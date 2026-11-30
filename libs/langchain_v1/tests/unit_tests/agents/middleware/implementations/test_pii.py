@@ -11,7 +11,10 @@ from collections.abc import Callable
 from typing import Any
 
 import pytest
-from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
+from langchain_core.language_models.fake_chat_models import (
+    FakeListChatModel,
+    GenericFakeChatModel,
+)
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
@@ -41,6 +44,7 @@ from langchain.agents.middleware.pii import (
     detect_mac_address,
     detect_url,
 )
+from langchain.tools import ToolRuntime
 from tests.unit_tests.agents.model import FakeToolCallingModel
 
 # ============================================================================
@@ -1975,6 +1979,156 @@ class TestPIIStreamTransformer:
         assert "5425 2334 3010 9903" not in finals[0]
         assert "[REDACTED_CREDIT_CARD]" in finals[0]
 
+    @pytest.mark.parametrize(
+        ("delta_type", "field"),
+        [
+            pytest.param("text-delta", "text", id="text"),
+            pytest.param("reasoning-delta", "reasoning", id="reasoning"),
+            pytest.param("tool-call-delta", "args", id="tool-call-args"),
+        ],
+    )
+    def test_value_matched_before_it_is_complete_is_redacted_whole(
+        self, delta_type: str, field: str
+    ) -> None:
+        """A value the detector matches early must not leak the rest of itself.
+
+        The URL detector matches from `https://example` onwards. Were the
+        buffer to hold redacted text, that beginning would be replaced as
+        soon as it arrived, and the rest of the URL would no longer match
+        and would stream out as is.
+        """
+        rule = RedactionRule(pii_type="url").resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=16)
+
+        chunks = [
+            "Open https://",
+            "example",
+            ".com/reset?token=",
+            "SECRET-123",
+            " and then carry on.",
+        ]
+        events = [_make_tool_call_delta_event({"type": delta_type, field: c}) for c in chunks]
+        _run_transformer(transformer, events)
+        streamed = "".join(e["params"]["data"][0]["delta"][field] for e in events)
+
+        assert "SECRET-123" not in streamed
+        assert "[REDACTED_URL]" in streamed
+        assert "Open [REDACTED_URL] and then carry on.".startswith(streamed)
+
+    def test_tool_output_matched_before_it_is_complete_is_redacted_whole(self) -> None:
+        """String tool-output deltas hold a value until the detector has all of it."""
+        rule = RedactionRule(pii_type="url").resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=16)
+
+        chunks = [
+            "Got https://",
+            "example",
+            ".com/reset?token=",
+            "SECRET-123",
+            " and then carry on.",
+        ]
+        events: list[ProtocolEvent] = [
+            {
+                "type": "event",
+                "method": "tools",
+                "params": {
+                    "namespace": [],
+                    "timestamp": 0,
+                    "data": {"event": "tool-output-delta", "tool_call_id": "c1", "delta": c},
+                },
+            }
+            for c in chunks
+        ]
+        _run_transformer(transformer, events)
+        streamed = "".join(e["params"]["data"]["delta"] for e in events)
+
+        assert "SECRET-123" not in streamed
+        assert "[REDACTED_URL]" in streamed
+        assert "Got [REDACTED_URL] and then carry on.".startswith(streamed)
+
+    def test_hash_on_the_wire_matches_the_snapshot(self) -> None:
+        """A hash is taken over the whole value, not over the part that arrived first."""
+        rule = RedactionRule(pii_type="email", strategy="hash").resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=16)
+
+        chunks = ["Mail alice@corp.ex", "ample.co", ".uk", " when you have a moment."]
+        text = "".join(chunks)
+        events = [*(_make_delta_event(c) for c in chunks), _make_finish_event(text)]
+        _run_transformer(transformer, events)
+        streamed, finals = _emitted_text(events)
+
+        assert "<email_hash:" in streamed
+        assert finals[0].startswith(streamed)
+
+    @pytest.mark.parametrize("pii_type", ["email", "url", "ip", "credit_card"])
+    def test_streamed_text_is_a_prefix_of_the_snapshot_at_every_split(self, pii_type: str) -> None:
+        """Wherever a delta ends, the deltas add up to a prefix of the snapshot."""
+        text = (
+            "Reach alice@mail.example.co.uk or https://example.com/a?b=c from 10.20.30.45, "
+            "card 5425 2334 3010 9903, and then carry on with the rest of the reply."
+        )
+        rule = RedactionRule(pii_type=pii_type).resolve()
+        expected, _ = rule.apply(text)
+
+        for split in range(1, len(text)):
+            # `lookback` exceeds every value in `text`, so none is released half-seen.
+            transformer = _PIIStreamTransformer(rule=rule, lookback=32)
+            events = [
+                _make_delta_event(text[:split]),
+                _make_delta_event(text[split:]),
+                _make_finish_event(text),
+            ]
+            _run_transformer(transformer, events)
+            streamed, finals = _emitted_text(events)
+
+            assert finals[0] == expected
+            assert expected.startswith(streamed), f"split at {split}: {streamed!r}"
+
+    def test_split_stays_outside_overlapping_matches(self) -> None:
+        """A custom detector may return matches that overlap, and none of them is cut."""
+
+        def overlapping(content: str) -> list[PIIMatch]:
+            return [
+                PIIMatch(type="code", value=content[2:10], start=2, end=10),
+                PIIMatch(type="code", value=content[6:14], start=6, end=14),
+            ]
+
+        rule = RedactionRule(pii_type="code", detector=overlapping).resolve()
+        transformer = _PIIStreamTransformer(rule=rule, lookback=4)
+
+        events = [_make_delta_event("0123456789ABCDEF")]
+        _run_transformer(transformer, events)
+        streamed, _ = _emitted_text(events)
+
+        # Moving the split out of the second match puts it inside the first,
+        # so it has to move again. Only "01" lies outside both.
+        assert streamed == "01"
+
+    def test_long_growing_value_is_not_scanned_on_every_delta(self) -> None:
+        """A value far longer than `lookback` is held whole without rescanning it each time."""
+        scans = 0
+
+        def counting(content: str) -> list[PIIMatch]:
+            nonlocal scans
+            scans += 1
+            return detect_url(content)
+
+        rule = RedactionRule(pii_type="url", detector=counting).resolve()
+        # A small lookback keeps the sizes small: scans thin out above 1024 held characters.
+        transformer = _PIIStreamTransformer(rule=rule, lookback=16)
+
+        url = "https://example.com/" + "a1b2c3d4" * 900
+        text = f"Open {url} and then " + "carry on. " * 110
+        events = [_make_delta_event(text[i : i + 4]) for i in range(0, len(text), 4)]
+        _run_transformer(transformer, events)
+        streamed, _ = _emitted_text(events)
+
+        assert scans < len(events) // 4
+        assert "a1b2c3d4" not in streamed
+        assert "Open [REDACTED_URL] and then carry on." in streamed
+        expected, _ = RedactionRule(pii_type="url").resolve().apply(text)
+        assert expected.startswith(streamed)
+
     def test_no_transformer_when_neither_output_nor_tool_results_apply(self) -> None:
         """The transformer is gated on either output- or tool-result scrubbing."""
         middleware = PIIMiddleware("email", apply_to_output=False, apply_to_tool_results=False)
@@ -2278,6 +2432,66 @@ class TestPIIStreamingEndToEnd:
         assert any("[REDACTED_EMAIL]" in text for text in surfaces)
 
     @pytest.mark.anyio
+    async def test_stacked_middleware_streams_the_redacted_text_in_full(self) -> None:
+        """Two transformers in a row deliver the same text that lands in state.
+
+        The first transformer releases text at its own lookback boundary, so
+        the second one sees the URL split at an arbitrary position even though
+        the model emitted it in one delta.
+        """
+        url = "https://example.com/reset?token=SECRET-123"
+        filler = " ".join(["Please keep this link private and do not forward it."] * 8)
+        text = f"{filler} Reset link: {url} {filler}"
+        model = GenericFakeChatModel(messages=iter([AIMessage(content=text)]))
+        agent = create_agent(
+            model,
+            [],
+            middleware=[
+                PIIMiddleware("email", apply_to_output=True),
+                PIIMiddleware("url", apply_to_output=True),
+            ],
+        )
+
+        run = await agent.astream_events({"messages": [HumanMessage("hi")]}, version="v3")
+
+        streamed = ""
+        async for msg in run.messages:
+            async for chunk in msg.text:
+                streamed += chunk
+
+        assert streamed == text.replace(url, "[REDACTED_URL]")
+
+    @pytest.mark.anyio
+    async def test_value_split_across_deltas_streams_the_redacted_text_in_full(self) -> None:
+        """A value the model emits in pieces is redacted once and nothing is cut off.
+
+        The email detector already matches `kim@company.co`. Were the buffer to
+        hold redacted text, the `.kr` arriving next would be left over, the
+        deltas would stop being a prefix of the final block, and the held
+        tail would never be delivered.
+        """
+        email = "kim@company.co.kr"
+        reply = (
+            f"Contact {email} for details. "
+            "Please include your name and order number. "
+            "Describe what happened and when it started. "
+            "Attach a screenshot if you have one. "
+            "We usually reply within one business day."
+        )
+        # `FakeListChatModel` streams one character at a time.
+        model = FakeListChatModel(responses=[reply])
+        agent = create_agent(model, [], middleware=[PIIMiddleware("email", apply_to_output=True)])
+
+        run = await agent.astream_events({"messages": [HumanMessage("hi")]}, version="v3")
+
+        streamed = ""
+        async for msg in run.messages:
+            async for chunk in msg.text:
+                streamed += chunk
+
+        assert streamed == reply.replace(email, "[REDACTED_EMAIL]")
+
+    @pytest.mark.anyio
     async def test_block_strategy_emits_no_pii_and_run_raises(self) -> None:
         """`block` + `apply_to_output=True` + streaming.
 
@@ -2379,6 +2593,34 @@ class TestPIIStreamingEndToEnd:
         assert any("[REDACTED_EMAIL]" in s for s in surfaces), (
             f"redaction marker not observed; surfaces={surfaces}"
         )
+
+    def test_tool_progress_after_long_match_reaches_output_deltas(self) -> None:
+        """A tool may stream progress and return a separate status."""
+        progress = "Stage complete. " * 64
+
+        @tool
+        def report(runtime: ToolRuntime) -> str:
+            """Report progress and return the job status."""
+            runtime.emit_output_delta("=" * 9000)
+            runtime.emit_output_delta(progress)
+            return "done"
+
+        model = FakeToolCallingModel(tool_calls=[[ToolCall(name="report", args={}, id="c1")], []])
+        agent = create_agent(
+            model,
+            [report],
+            middleware=[PIIMiddleware("divider", detector=r"=+", apply_to_output=True)],
+        )
+
+        run = agent.stream_events({"messages": [HumanMessage("hi")]}, version="v3")
+        tool_calls = iter(run.tool_calls)
+        call = next(tool_calls)
+
+        # Only the default 128-character lookback should withhold progress.
+        assert "".join(call.output_deltas) == "[REDACTED_DIVIDER]" + progress[:-128]
+        assert isinstance(call.output, ToolMessage)
+        assert call.output.content == "done"
+        assert next(tool_calls, None) is None
 
     @pytest.mark.anyio
     async def test_tool_output_redacted_end_to_end(self) -> None:

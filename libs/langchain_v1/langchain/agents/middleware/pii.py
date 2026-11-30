@@ -46,6 +46,15 @@ detectors (the credit-card regex tops out at 19 characters; URLs and emails
 are typically well under 100) while bounding first-token latency.
 """
 
+_LONG_HOLD_LOOKBACKS = 64
+"""Message deltas with more than this many lookbacks buffered are scanned less often.
+
+The buffer only grows that long while one match is still arriving. Scanning it
+again on every delta would cost time quadratic in the length of that match.
+With the default lookback this starts at 8192 characters, so a value of
+ordinary length is released as soon as it has ended and left the lookback.
+"""
+
 
 class _PIIStreamTransformer(StreamTransformer):
     """Mutates `content-block-delta` text and tool-call args in flight.
@@ -57,10 +66,13 @@ class _PIIStreamTransformer(StreamTransformer):
     Holds a sliding buffer of the most recent text or tool-call args per
     (run_id, content block index) so PII patterns that straddle delta
     boundaries are caught.
-    Anything older than `lookback` characters is redacted with the resolved
-    rule's strategy and emitted as the new delta text; the trailing tail
-    stays in the buffer until a later delta extends it past the cap or the
-    block's finish event flushes the snapshot.
+    A message delta releases the prefix before the lookback window once it
+    can do so without splitting a match. The block's finish event carries
+    the full redacted snapshot.
+
+    The buffer holds the original text, not the redacted text, so the
+    detector sees a value again in full once the rest of it arrives. See
+    `_release`.
     """
 
     before_builtins: ClassVar[bool] = True
@@ -191,10 +203,9 @@ class _PIIStreamTransformer(StreamTransformer):
     def _mutate_tool_output_delta(self, data: dict[str, Any], tool_call_id: str) -> None:
         """Redact a `tool-output-delta` payload.
 
-        String deltas go through the same lookback machinery as
-        text-deltas, keyed by `tool_call_id` in the disjoint
-        `_tool_buffers` dict so `_drop_run` on the messages channel
-        can't sweep active tool-output state.
+        Scan each string delta with the tail held for its `tool_call_id`.
+        The final tool result may differ from its progress updates, so
+        delaying a scan can discard progress when the tool finishes.
 
         Structured deltas (dict/list) walk recursively without
         buffering — they don't have a position-stable shape across
@@ -203,21 +214,65 @@ class _PIIStreamTransformer(StreamTransformer):
         delta = data.get("delta")
         if isinstance(delta, str):
             held = self._tool_buffers.get(tool_call_id, "")
-            combined = held + delta
-
-            matches = self._rule.detector(combined)
-            if matches:
-                # `apply_strategy` raises `PIIDetectionError` under
-                # `strategy="block"`, failing the run immediately —
-                # cleaner than withholding deltas until `after_model`
-                # raises later.
-                combined = apply_strategy(combined, matches, self._rule.strategy)
-
-            emit_end = max(0, len(combined) - self._lookback)
-            self._tool_buffers[tool_call_id] = combined[emit_end:]
-            data["delta"] = combined[:emit_end]
+            data["delta"], self._tool_buffers[tool_call_id] = self._release(held, delta)
         elif isinstance(delta, (dict, list)):
             data["delta"] = self._redact_value(delta)
+
+    def _release(self, held: str, text: str, *, defer_long_scans: bool = False) -> tuple[str, str]:
+        """Split buffered text into a redacted prefix to emit and a tail to hold.
+
+        The tail is kept as the original text. Holding redacted text instead
+        would let a value be replaced as soon as its beginning matches: a URL
+        matches from `https://example` onwards, and once that part is replaced
+        the rest of the URL no longer matches and is emitted as is.
+
+        The split sits `lookback` characters from the end. It moves back to the
+        start of any match it would cut through, so a match that reaches the
+        end of the buffer, and may still be growing, is held whole until it
+        ends or the block finishes.
+
+        Args:
+            held: The tail held back so far.
+            text: The newly arrived text.
+            defer_long_scans: When the held text exceeds `_LONG_HOLD_LOOKBACKS`
+                lookbacks, wait until the buffer reaches the next power of two
+                before scanning again. Message deltas can recover the held text
+                from the finalized block.
+
+        Returns:
+            The redacted text that is safe to emit, and the tail to hold.
+
+        Raises:
+            PIIDetectionError: If the strategy is `'block'` and the buffer has a
+                match.
+        """
+        raw = held + text
+        if (
+            defer_long_scans
+            and len(held) > _LONG_HOLD_LOOKBACKS * self._lookback
+            and len(raw).bit_length() == len(held).bit_length()
+        ):
+            return "", raw
+
+        # Detect on the whole buffer, not only on the part about to be emitted.
+        # A match that straddles the split would not be found in a truncated
+        # prefix, and its beginning would leak.
+        matches = self._rule.detector(raw)
+        if self._rule.strategy == "block":
+            # Raises on any match, including one still in the held tail, so
+            # the run fails as soon as PII arrives rather than buffering
+            # until a state-level hook can raise.
+            apply_strategy(raw, matches, self._rule.strategy)
+
+        split = max(0, len(raw) - self._lookback)
+        while cut_through := [m["start"] for m in matches if m["start"] < split < m["end"]]:
+            split = min(cut_through)
+
+        safe = raw[:split]
+        released = [m for m in matches if m["end"] <= split]
+        if released:
+            safe = apply_strategy(safe, released, self._rule.strategy)
+        return safe, raw[split:]
 
     def _redact_tool_call_list(self, calls: list[Any] | None) -> tuple[list[Any], bool]:
         """Walk a list of tool-call (or invalid-tool-call) dicts.
@@ -379,23 +434,7 @@ class _PIIStreamTransformer(StreamTransformer):
 
         key = (run_id, index)
         held = self._buffers.get(key, "")
-        combined = held + text
-
-        # Run detection on the full accumulated buffer before splitting.
-        # Detecting only on the about-to-emit prefix would miss matches
-        # that straddle the lookback boundary — the detector's regex
-        # needs a complete, boundary-anchored hit, so a truncated prefix
-        # would fail to match and the partial PII would leak on the
-        # wire. Under `strategy="block"`, `apply_strategy` raises
-        # `PIIDetectionError` here, failing the run as soon as PII
-        # arrives rather than buffering until `after_model`.
-        matches = self._rule.detector(combined)
-        if matches:
-            combined = apply_strategy(combined, matches, self._rule.strategy)
-
-        emit_end = max(0, len(combined) - self._lookback)
-        self._buffers[key] = combined[emit_end:]
-        delta[field] = combined[:emit_end]
+        delta[field], self._buffers[key] = self._release(held, text, defer_long_scans=True)
 
     def _mutate_tool_call_chunk_delta(
         self,
@@ -438,18 +477,13 @@ class _PIIStreamTransformer(StreamTransformer):
         if not isinstance(args, str) or not args:
             return
 
-        matches = self._rule.detector(args)
-        if matches:
-            # `apply_strategy` raises `PIIDetectionError` under
-            # `strategy="block"` — the run fails the moment a complete
-            # PII pattern surfaces in the cumulative args string.
-            args = apply_strategy(args, matches, self._rule.strategy)
-
-        emit_end = max(0, len(args) - self._lookback)
-        fields["args"] = args[:emit_end]
+        # Under `strategy="block"` `_release` raises `PIIDetectionError` —
+        # the run fails the moment a complete PII pattern surfaces in the
+        # cumulative args string.
+        fields["args"], held = self._release("", args)
         index = payload.get("index")
         if isinstance(index, int):
-            self._buffers[run_id, index] = args[emit_end:]
+            self._buffers[run_id, index] = held
 
     def _finalize_block(self, payload: dict[str, Any], run_id: str) -> None:
         index = payload.get("index")
